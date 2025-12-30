@@ -7,4 +7,6 @@ requires-python = ">=3.14"
 dependencies = [
     "pandas>=2.3.3",
     "requests>=2.32.5",
+    "astroquery>=0.4.7",
+    "beautifulsoup4>=4.12.3",
 ]

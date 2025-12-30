@@ -1,0 +1,750 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>History of Spaceflight</title>
+    <style>
+        body { margin: 0; background: #000; color: white; font-family: 'Segoe UI', Tahoma, sans-serif; overflow: hidden; }
+        canvas { display: block; }
+
+        #hud { position: absolute; top: 20px; left: 20px; background: rgba(0,0,0,0.8); padding: 20px; border-radius: 10px; border: 1px solid #00ffff; width: 250px; pointer-events: auto; }
+        #date-display { font-size: 28px; font-weight: bold; color: #00ffff; margin-bottom: 10px; }
+        
+        .control-group { margin-bottom: 15px; }
+        label { display: block; font-size: 12px; text-transform: uppercase; color: #888; }
+        input[type=range] { width: 100%; cursor: pointer; }
+
+        #timeline-container { position: absolute; bottom: 30px; left: 5%; width: 90%; background: rgba(0,0,0,0.7); padding: 20px; border-radius: 50px; pointer-events: auto; }
+        
+        #card { 
+            position: absolute; right: 20px; top: 20px; width: 320px; 
+            background: #111; border: 2px solid #00ffff; display: none; padding: 0; pointer-events: auto;
+        }
+        #card img { width: 100%; height: 200px; background: #222; object-fit: cover; }
+        .card-inner { padding: 15px; }
+
+        #focus-select {
+            background: #000; color: #00ffff; border: 1px solid #00ffff; padding: 5px; width: 100%; margin-bottom: 10px;
+        }
+    </style>
+</head>
+<body>
+
+<div id="hud">
+    <div id="date-display">1957-10-04</div>
+    
+    <div class="control-group">
+        <label>Focus Target</label>
+        <select id="focus-select">
+            <option value="Sun">Sun</option>
+            <option value="Earth">Earth</option>
+        </select>
+    </div>
+    
+    <div class="control-group">
+        <label>Simulation Speed</label>
+        <input type="range" id="speedRange" min="0" max="140" value="30">
+        <div id="speed-label" style="font-size: 11px; color: #00ffff;">Speed: 1x</div>
+    </div>
+
+    <div class="control-group">
+        <label>Marker Size</label>
+        <input type="range" id="markerSize" min="0.2" max="8" value="1.5" step="0.1">
+        <div id="markerSize-label" style="font-size: 11px; color: #00ffff;">1.5x</div>
+    </div>
+    
+    <div class="control-group">
+        <label style="display: flex; align-items: center; gap: 8px; cursor: pointer;">
+            <input type="checkbox" id="showTrajectories" checked>
+            <span>Trajectories</span>
+        </label>
+        <label style="display: flex; align-items: center; gap: 8px; cursor: pointer;">
+            <input type="checkbox" id="showMissions" checked>
+            <span>Missions</span>
+        </label>
+        <label style="display: flex; align-items: center; gap: 8px; cursor: pointer;">
+            <input type="checkbox" id="showSatellites" checked>
+            <span>Earth Satellites</span>
+        </label>
+    </div>
+</div>
+
+<div id="timeline-container">
+    <label>Timeline Scrubber (1957 - 2026)</label>
+    <input type="range" id="timeScrubber" min="0" max="100" value="0" step="0.01">
+</div>
+
+<div id="card">
+    <img id="card-img" src="">
+    <div class="card-inner">
+        <h2 id="card-name" style="margin:0; color:#00ffff;"></h2>
+        <p id="card-stats" style="font-size: 13px; line-height: 1.6;"></p>
+        <button onclick="document.getElementById('card').style.display='none'" style="background:#00ffff; border:none; padding:5px 10px; cursor:pointer;">Close</button>
+    </div>
+</div>
+
+<script type="importmap">
+    { "imports": { "three": "https://unpkg.com/three@0.160.0/build/three.module.js", "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/" } }
+</script>
+
+<script type="module">
+    import * as THREE from 'three';
+    import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+
+    // --- CONFIG ---
+    const START_TIME = new Date("1957-10-01T00:00:00Z").getTime();
+    const END_TIME = new Date("2026-01-01T00:00:00Z").getTime();
+    const SCALE = 0.001; // 1 unit = 1000 km
+    
+    let simTime = START_TIME;
+    let speedExp = 30; 
+    let markerScale = 1.5;
+    const baseMarkerPx = 10; // diameter in pixels at markerScale=1.0
+    
+    // Scene State
+    let solarSystemData = {};
+    let missionsData = [];
+    let earthSatellitesData = [];
+    
+    let celestialBodies = {}; // Map of name -> Mesh/Group
+    let activeMissions = new Map(); // Map of id -> Mesh
+    let earthSatellites = new Map(); // Map of id -> Mesh
+    
+    let focusTarget = "Earth";
+    let cameraOffset = new THREE.Vector3(0, 20, 40); // Relative to focus target
+
+    // --- THREE JS SETUP ---
+    const scene = new THREE.Scene();
+    const camera = new THREE.PerspectiveCamera(60, window.innerWidth / window.innerHeight, 0.1, 10000000); // Massive far plane
+
+    const renderer = new THREE.WebGLRenderer({ antialias: true, logarithmicDepthBuffer: true });
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    document.body.appendChild(renderer.domElement);
+
+    const controls = new OrbitControls(camera, renderer.domElement);
+    controls.enableDamping = true;
+    controls.dampingFactor = 0.05;
+    controls.enablePan = false;
+
+    // Lighting
+    scene.add(new THREE.AmbientLight(0x333333));
+    const sunLight = new THREE.PointLight(0xffffff, 2, 0, 0); // Sun is point light at 0,0,0
+    scene.add(sunLight);
+
+    const texLoader = new THREE.TextureLoader();
+
+    // Starfield skybox (camera-attached so it always feels infinitely far)
+    const skyTex = texLoader.load('https://threejs.org/examples/textures/galaxy_starfield.png');
+    const sky = new THREE.Mesh(
+        new THREE.SphereGeometry(9_000_000, 32, 32),
+        new THREE.MeshBasicMaterial({ map: skyTex, side: THREE.BackSide })
+    );
+    camera.add(sky);
+    scene.add(camera);
+
+    // Groups
+    const solarSystemGroup = new THREE.Group();
+    scene.add(solarSystemGroup);
+
+    // Sun Mesh
+    const sunMesh = new THREE.Mesh(
+        new THREE.SphereGeometry(696340 * SCALE, 32, 32),
+        new THREE.MeshBasicMaterial({ color: 0xffff00 })
+    );
+    solarSystemGroup.add(sunMesh);
+    celestialBodies["Sun"] = sunMesh;
+
+    // Earth System Group (Holds Earth + Satellites)
+    const earthSystemGroup = new THREE.Group();
+    solarSystemGroup.add(earthSystemGroup);
+    celestialBodies["Earth"] = earthSystemGroup;
+
+    // Earth Mesh (Inside EarthSystem)
+    // We'll load texture if possible, else Blue
+    const earthMesh = new THREE.Mesh(
+        new THREE.SphereGeometry(6371 * SCALE, 32, 32),
+        new THREE.MeshPhongMaterial({
+            map: texLoader.load('https://unpkg.com/three-globe/example/img/earth-blue-marble.jpg'),
+            specular: new THREE.Color(0x333333),
+            shininess: 5
+        })
+    );
+    // Align Earth Axis (Axial tilt ~23.5 deg)
+    earthMesh.rotation.z = 23.5 * Math.PI / 180; 
+    earthSystemGroup.add(earthMesh);
+
+    function astroToThree(posKm) {
+        return new THREE.Vector3(posKm[0] * SCALE, posKm[2] * SCALE, -posKm[1] * SCALE);
+    }
+
+    // --- DATA LOADING ---
+    async function loadData() {
+        try {
+            const res = await fetch('./spacecraft_data.json');
+            const data = await res.json();
+            
+            solarSystemData = data.solarSystem;
+            missionsData = data.missions;
+            earthSatellitesData = data.earthSatellites;
+
+            initSolarSystem();
+            initUI();
+        } catch (e) {
+            console.error("Failed to load data", e);
+        }
+    }
+
+    function initSolarSystem() {
+        // Build a real body hierarchy using `parent`:
+        // - bodies with parent "Sun" attach to `solarSystemGroup`
+        // - moons attach to their parent body's group
+        // - Earth is represented by `earthSystemGroup` and contains `earthMesh`
+
+        const bodyTextureUrls = {
+            Mercury: 'https://threejs.org/examples/textures/planets/mercury.jpg',
+            Venus: 'https://threejs.org/examples/textures/planets/venus.jpg',
+            Mars: 'https://threejs.org/examples/textures/planets/mars_1k_color.jpg',
+            Jupiter: 'https://threejs.org/examples/textures/planets/jupiter.jpg',
+            Saturn: 'https://threejs.org/examples/textures/planets/saturn.jpg',
+            Uranus: 'https://threejs.org/examples/textures/planets/uranus.jpg',
+            Neptune: 'https://threejs.org/examples/textures/planets/neptune.jpg',
+            Moon: 'https://threejs.org/examples/textures/planets/moon_1024.jpg',
+        };
+
+        const bodyColors = {
+            Sun: 0xffff00,
+            Mercury: 0xaaaaaa,
+            Venus: 0xffcc66,
+            Earth: 0x2266ff,
+            Moon: 0x888888,
+            Mars: 0xff5533,
+            Jupiter: 0xffaa88,
+            Saturn: 0xf2d3a6,
+            Uranus: 0x88ccff,
+            Neptune: 0x4455ff,
+            Pluto: 0xcccccc,
+        };
+
+        const nodes = {}; // name -> { group, mesh, data, trail }
+
+        // Seed nodes for Sun/Earth.
+        nodes.Sun = { group: solarSystemGroup, mesh: sunMesh, data: solarSystemData.Sun, trail: null };
+        nodes.Earth = { group: earthSystemGroup, mesh: earthMesh, data: solarSystemData.Earth, trail: null };
+
+        // Create groups for all other bodies (except Sun/Earth which already exist).
+        for (const [name, body] of Object.entries(solarSystemData)) {
+            if (name === 'Sun' || name === 'Earth') continue;
+
+        const group = new THREE.Group();
+            group.name = `bodyGroup:${name}`;
+
+            const radiusKm = body.radius_km ?? 2000;
+            const radius = radiusKm * SCALE;
+            const renderRadius = Math.max(radius, 500 * SCALE); // keep small bodies visible
+
+            let material;
+            const textureUrl = bodyTextureUrls[name];
+            if (textureUrl) {
+                material = new THREE.MeshPhongMaterial({
+                    map: texLoader.load(textureUrl),
+                    shininess: 2,
+                });
+            } else {
+                material = new THREE.MeshPhongMaterial({ color: bodyColors[name] ?? 0xffffff, shininess: 1 });
+            }
+
+            const mesh = new THREE.Mesh(new THREE.SphereGeometry(renderRadius, 32, 32), material);
+            mesh.name = `bodyMesh:${name}`;
+            group.add(mesh);
+
+            nodes[name] = { group, mesh, data: body, trail: null };
+        }
+
+        // Attach by parent.
+        for (const [name, node] of Object.entries(nodes)) {
+            if (name === 'Sun' || name === 'Earth') continue;
+            const parentName = node.data?.parent ?? 'Sun';
+            const parentNode = nodes[parentName] ?? nodes.Sun;
+            parentNode.group.add(node.group);
+            celestialBodies[name] = node.group;
+
+            // Add a trajectory line in the *same* frame as the stored trajectory:
+            // - parent == Sun => heliocentric line
+            // - parent == Planet => planet-centric (relative) line, attached to that parent group
+            if (node.data?.trajectory?.length) {
+                const pts = node.data.trajectory.map(p => astroToThree(p.pos));
+                const geo = new THREE.BufferGeometry().setFromPoints(pts);
+                const line = new THREE.Line(geo, new THREE.LineBasicMaterial({ color: 0x333333 }));
+                line.name = `bodyTrail:${name}`;
+                parentNode.group.add(line);
+                node.trail = line;
+            }
+        }
+        
+        // Populate Focus Dropdown
+        const select = document.getElementById('focus-select');
+        const bodyNames = Object.keys(nodes).filter(n => n !== 'Sun' && n !== 'Earth').sort();
+        bodyNames.forEach((name) => {
+            const opt = document.createElement('option');
+            opt.value = name;
+            opt.innerText = name;
+            select.appendChild(opt);
+        });
+        
+        // Add missions to dropdown
+        missionsData.forEach(m => {
+            const opt = document.createElement('option');
+            opt.value = "mission:" + m.name;
+            opt.innerText = m.name;
+            select.appendChild(opt);
+        });
+
+        // Stash nodes for animate loop.
+        scene.userData.bodyNodes = nodes;
+    }
+
+    function computeFocusWorldPos(value) {
+        if (value === "Sun") return new THREE.Vector3(0, 0, 0);
+        if (value === "Earth") return earthSystemGroup.position.clone();
+        if (value.startsWith("mission:")) {
+            const name = value.slice("mission:".length);
+            const missionNode = activeMissions.get(name);
+            if (missionNode?.marker) return missionNode.marker.position.clone();
+            return new THREE.Vector3(0, 0, 0);
+        }
+        const node = scene.userData.bodyNodes?.[value];
+        if (node?.group) return node.group.getWorldPosition(new THREE.Vector3());
+        return new THREE.Vector3(0, 0, 0);
+    }
+
+    function setFocus(value) {
+        focusTarget = value;
+        const select = document.getElementById('focus-select');
+        if (select && select.value !== value) select.value = value;
+
+        // Preserve current camera orientation/zoom; just retarget smoothly.
+        const pos = computeFocusWorldPos(value);
+        scene.userData.lastTargetPos = pos.clone();
+        controls.target.copy(pos);
+    }
+
+    function initUI() {
+        document.getElementById('focus-select').addEventListener('change', (e) => {
+            setFocus(e.target.value);
+        });
+        
+        // Prevent click-through
+        ['speedRange', 'timeScrubber', 'focus-select', 'showTrajectories', 'showMissions', 'showSatellites', 'markerSize'].forEach(id => {
+            const el = document.getElementById(id);
+            if(el) {
+                el.addEventListener('mousedown', e => e.stopPropagation());
+                el.addEventListener('click', e => e.stopPropagation());
+            }
+        });
+
+        document.getElementById('markerSize').addEventListener('input', (e) => {
+            markerScale = parseFloat(e.target.value);
+            document.getElementById('markerSize-label').innerText = `${Math.round(baseMarkerPx * markerScale)}px`;
+        });
+
+        // Click-to-focus in the 3D scene: missions + satellites (planets are selected via dropdown for now)
+        let mouseDown = null;
+        let dragging = false;
+        const dragPx = 5;
+
+        window.addEventListener('mousedown', (e) => {
+            if (e.target.closest('#hud') || e.target.closest('#timeline-container') || e.target.closest('#card')) return;
+            mouseDown = { x: e.clientX, y: e.clientY };
+            dragging = false;
+        });
+        window.addEventListener('mousemove', (e) => {
+            if (!mouseDown) return;
+            const dx = Math.abs(e.clientX - mouseDown.x);
+            const dy = Math.abs(e.clientY - mouseDown.y);
+            if (dx > dragPx || dy > dragPx) dragging = true;
+        });
+        window.addEventListener('mouseup', () => { mouseDown = null; });
+
+        window.addEventListener('click', (e) => {
+            if (e.target.closest('#hud') || e.target.closest('#timeline-container') || e.target.closest('#card')) return;
+            if (dragging) return;
+
+            const mouse = new THREE.Vector2(
+                (e.clientX / window.innerWidth) * 2 - 1,
+                -(e.clientY / window.innerHeight) * 2 + 1
+            );
+            const raycaster = new THREE.Raycaster();
+            raycaster.setFromCamera(mouse, camera);
+
+            const clickables = [];
+            // missions
+            for (const m of activeMissions.values()) {
+                if (m.marker) clickables.push(m.marker);
+            }
+            // satellites
+            for (const s of earthSatellites.values()) {
+                clickables.push(s);
+            }
+
+            const hits = raycaster.intersectObjects(clickables, true);
+            if (!hits.length) return;
+
+            const hit = hits[0].object;
+            if (hit.userData?.type === 'mission') {
+                setFocus(`mission:${hit.userData.name}`);
+                showCardFromRecord(hit.userData);
+            } else if (hit.userData?.type === 'satellite') {
+                setFocus('Earth');
+                showCardFromRecord(hit.userData);
+            }
+        });
+
+        // ESC closes the card
+        window.addEventListener('keydown', (e) => {
+            if (e.key === 'Escape') {
+                document.getElementById('card').style.display = 'none';
+            }
+        });
+    }
+
+    const _tmpWorldPos = new THREE.Vector3();
+    function applyConstantPixelSize(mesh, desiredPx) {
+        // Keep the marker the same visual size regardless of zoom by scaling with distance.
+        mesh.getWorldPosition(_tmpWorldPos);
+        const dist = camera.position.distanceTo(_tmpWorldPos);
+        if (!isFinite(dist) || dist <= 0) return;
+
+        const vFov = THREE.MathUtils.degToRad(camera.fov);
+        const viewHeight = renderer.domElement.clientHeight || window.innerHeight;
+        const worldPerPixel = (2 * Math.tan(vFov / 2) * dist) / viewHeight;
+        const desiredWorldDiameter = desiredPx * worldPerPixel;
+
+        const baseRadius = mesh.userData.baseRadius ?? 1;
+        const scale = desiredWorldDiameter / (2 * baseRadius);
+        if (!isFinite(scale) || scale <= 0) return;
+        mesh.scale.setScalar(scale);
+    }
+
+    function showCardFromRecord(record) {
+        const card = document.getElementById('card');
+        const nameEl = document.getElementById('card-name');
+        const statsEl = document.getElementById('card-stats');
+        const imgEl = document.getElementById('card-img');
+
+        card.style.display = 'block';
+        nameEl.innerText = record.name ?? 'Unknown';
+
+        const lines = [];
+        if (record.type) lines.push(`Type: ${record.type}`);
+        if (record.launch) lines.push(`Launch: ${record.launch}`);
+        if (record.kind) lines.push(`Kind: ${record.kind}`);
+        if (record.radius_km) lines.push(`Radius: ${record.radius_km.toLocaleString()} km`);
+        if (record.orbit?.apogee || record.orbit?.perigee) {
+            lines.push(`Orbit: ${record.orbit.apogee ?? '?'}km x ${record.orbit.perigee ?? '?'}km`);
+        }
+        if (record.info?.description) lines.push(record.info.description);
+
+        statsEl.innerHTML = lines.join('<br>');
+
+        const url = record.info?.imageUrl;
+        imgEl.src = url || '';
+        imgEl.style.display = url ? 'block' : 'none';
+    }
+
+    function formatSimRate(simSecondsPerRealSecond) {
+        const units = [
+            { name: 'second', s: 1 },
+            { name: 'minute', s: 60 },
+            { name: 'hour', s: 3600 },
+            { name: 'day', s: 86400 },
+            { name: 'week', s: 86400 * 7 },
+            { name: 'month', s: 86400 * 30 },
+            { name: 'year', s: 86400 * 365 },
+        ];
+
+        // Choose a unit that yields a readable number (roughly 1..60)
+        let best = units[0];
+        let bestVal = simSecondsPerRealSecond / best.s;
+        for (const u of units) {
+            const v = simSecondsPerRealSecond / u.s;
+            if (v >= 1 && v < 60) {
+                best = u;
+                bestVal = v;
+                break;
+            }
+            best = u;
+            bestVal = v;
+        }
+
+        const value = bestVal >= 10 ? bestVal.toFixed(1) : bestVal.toFixed(2);
+        const plural = parseFloat(value) === 1 ? '' : 's';
+        return `${value} ${best.name}${plural} / second`;
+    }
+
+    // --- INTERPOLATION ---
+    function getInterpolatedPosition(trajectory, timeMs) {
+        if (!trajectory || trajectory.length === 0) return null;
+        // Binary search for segment
+        let lo = 0;
+        let hi = trajectory.length - 1;
+        if (timeMs <= trajectory[0].ts) return { pos: trajectory[0].pos, vel: trajectory[0].vel };
+        if (timeMs >= trajectory[hi].ts) return { pos: trajectory[hi].pos, vel: trajectory[hi].vel };
+
+        while (hi - lo > 1) {
+            const mid = (lo + hi) >> 1;
+            if (trajectory[mid].ts <= timeMs) lo = mid;
+            else hi = mid;
+        }
+
+        const p1 = trajectory[lo];
+        const p2 = trajectory[hi];
+        const alpha = (timeMs - p1.ts) / (p2.ts - p1.ts);
+
+        return {
+            pos: [
+                p1.pos[0] + (p2.pos[0] - p1.pos[0]) * alpha,
+                p1.pos[1] + (p2.pos[1] - p1.pos[1]) * alpha,
+                p1.pos[2] + (p2.pos[2] - p1.pos[2]) * alpha,
+            ],
+            vel: p1.vel && p2.vel ? [
+                p1.vel[0] + (p2.vel[0] - p1.vel[0]) * alpha,
+                p1.vel[1] + (p2.vel[1] - p1.vel[1]) * alpha,
+                p1.vel[2] + (p2.vel[2] - p1.vel[2]) * alpha,
+            ] : undefined,
+        };
+    }
+
+    // --- SIMULATION ---
+    function animate() {
+        requestAnimationFrame(animate);
+        
+        const realSpeed = Math.pow(1.15, speedExp);
+        document.getElementById('speed-label').innerText = formatSimRate(realSpeed);
+        simTime += (realSpeed * 1000 / 60);
+
+        const currentDate = new Date(simTime);
+        document.getElementById('date-display').innerText = currentDate.toISOString().slice(0, 16).replace('T', ' ') + 'Z';
+        document.getElementById('timeScrubber').value = ((simTime - START_TIME) / (END_TIME - START_TIME)) * 100;
+
+        // 1. Update Celestial Bodies (Sun-centered, with moons relative to their parent)
+        const showTrajectories = document.getElementById('showTrajectories').checked;
+        const nodes = scene.userData.bodyNodes || {};
+
+        // Earth system (Earth group position is heliocentric)
+        if (solarSystemData.Earth?.trajectory) {
+            const state = getInterpolatedPosition(solarSystemData.Earth.trajectory, simTime);
+            if (state) {
+                earthSystemGroup.position.copy(astroToThree(state.pos));
+            }
+        }
+
+        // Earth rotation: one sidereal-ish rotation per day (simple)
+        const dayFraction = (simTime / (1000 * 60 * 60 * 24)) % 1;
+        earthMesh.rotation.y = dayFraction * Math.PI * 2;
+
+        for (const [name, node] of Object.entries(nodes)) {
+            if (name === 'Sun' || name === 'Earth') continue;
+            if (!node?.data?.trajectory) continue;
+
+            node.group.visible = true;
+            if (node.trail) node.trail.visible = showTrajectories;
+
+            const state = getInterpolatedPosition(node.data.trajectory, simTime);
+            if (!state) continue;
+            node.group.position.copy(astroToThree(state.pos));
+        }
+
+        const markersToScale = [];
+
+        // 2. Update Missions
+        const showMissions = document.getElementById('showMissions').checked;
+        if (showMissions) {
+            missionsData.forEach(m => {
+                const launchTs = new Date(m.launch).getTime();
+                if (simTime < launchTs) return;
+
+                let node = activeMissions.get(m.name);
+                if (!node) {
+                    const markerGeom = new THREE.SphereGeometry(2500 * SCALE, 12, 12);
+                    const markerMat = new THREE.MeshBasicMaterial({ color: 0x00ff66 });
+                    const marker = new THREE.Mesh(markerGeom, markerMat);
+                    marker.userData = { ...m, type: 'mission' };
+                    marker.userData.baseRadius = 2500 * SCALE;
+                    marker.name = `missionMarker:${m.name}`;
+                    solarSystemGroup.add(marker);
+
+                    let trail = null;
+                    if (m.trajectory?.length) {
+                        const pts = m.trajectory.map(p => astroToThree(p.pos));
+                        const geo = new THREE.BufferGeometry().setFromPoints(pts);
+                        trail = new THREE.Line(geo, new THREE.LineBasicMaterial({ color: 0x00aa44, transparent: true, opacity: 0.5 }));
+                        trail.name = `missionTrail:${m.name}`;
+                        solarSystemGroup.add(trail);
+                    }
+
+                    node = { marker, trail, record: m };
+                    activeMissions.set(m.name, node);
+                }
+
+                const state = getInterpolatedPosition(m.trajectory, simTime);
+                if (state) node.marker.position.copy(astroToThree(state.pos));
+                markersToScale.push(node.marker);
+            });
+        } else {
+            for (const node of activeMissions.values()) {
+                if (node.marker) solarSystemGroup.remove(node.marker);
+                if (node.trail) solarSystemGroup.remove(node.trail);
+            }
+            activeMissions.clear();
+        }
+
+        // 3. Update Earth Satellites
+        const showSat = document.getElementById('showSatellites').checked;
+        if (showSat && earthSatellitesData.length > 0) {
+            // Create batch if needed
+            // For 25k satellites, we need InstancedMesh.
+            // Simplified: only show active ones.
+            // We'll process a chunk or use a simpler visualization.
+            // Let's try creating meshes for active ones.
+            
+            earthSatellitesData.forEach(sat => {
+                const launchTs = new Date(sat.launch).getTime();
+                const decayTs = sat.decay ? new Date(sat.decay).getTime() : Infinity;
+                
+                const isActive = simTime >= launchTs && simTime <= decayTs;
+                
+                if (isActive && !earthSatellites.has(sat.id)) {
+                    // Spawn
+                    // Use a simple dot (Mesh)
+                    const geom = new THREE.SphereGeometry(400 * SCALE, 4, 4); // 400km visual size
+                    const mat = new THREE.MeshBasicMaterial({ color: 0x00ffff });
+                    const mesh = new THREE.Mesh(geom, mat);
+                    mesh.userData = { ...sat, type: 'satellite' };
+                    mesh.userData.baseRadius = 400 * SCALE;
+                    earthSystemGroup.add(mesh); // Add to EarthSystem!
+                    earthSatellites.set(sat.id, mesh);
+                } else if (!isActive && earthSatellites.has(sat.id)) {
+                    // Despawn
+                    const mesh = earthSatellites.get(sat.id);
+                    earthSystemGroup.remove(mesh);
+                    earthSatellites.delete(sat.id);
+            }
+
+                if (isActive) {
+                    const mesh = earthSatellites.get(sat.id);
+                    // Keplerian propagation
+                    // a = semi-major axis (km)
+                    // e = ecc
+                    // i = inc
+                    // raan, argPe, meanAnomaly
+                    
+                    const p = sat.orbit.perigee + 6371;
+                    const a = (sat.orbit.apogee + 6371 + p) / 2;
+                    // If orbit is invalid (0,0), use LEO default
+                    const validOrbit = sat.orbit.apogee > 0;
+                    const axis = validOrbit ? a : 6371 + 400;
+                    
+                    // Period (s) = 2pi * sqrt(a^3 / mu)
+                    // mu Earth = 3.986e5 km^3/s^2
+                    const period = 2 * Math.PI * Math.sqrt(Math.pow(axis, 3) / 398600.4418);
+                    
+                    // Mean Motion
+                    const n = 2 * Math.PI / period;
+                    const dt = (simTime - launchTs) / 1000; // seconds
+                    const M = n * dt; // Simple mean anomaly (circular approx)
+                    
+                    // Position in perifocal frame (Circular approx for stability)
+                    const x = axis * Math.cos(M) * SCALE;
+                    const y = axis * Math.sin(M) * SCALE;
+                    const z = 0;
+                    
+                    // Rotate to orbital plane
+                    // 1. Inclination (rotate around x? No, standard is rotate x by i)
+                    // 2. RAAN (rotate around z)
+                    // Using Three.js Y-up:
+                    // Orbit plane is XZ? No, usually XY in perifocal.
+                    // Let's say orbit is in XZ plane initially.
+                    // Negate sin term so prograde motion matches Earth's eastward rotation (west->east)
+                    const pos = new THREE.Vector3(Math.cos(M) * axis * SCALE, 0, -Math.sin(M) * axis * SCALE);
+                    
+                    // Apply Inclination around X (tilt orbit plane) and RAAN around Y (Earth rotation axis).
+                    // This makes inc=0 equatorial, and prograde matches Earth rotation (increasing M moves +X -> +Z).
+                    const incRad = (sat.orbit.inc || 0) * Math.PI / 180;
+                    pos.applyAxisAngle(new THREE.Vector3(1, 0, 0), incRad);
+
+                    if (!sat.userDataRaan) sat.userDataRaan = Math.random() * Math.PI * 2;
+                    pos.applyAxisAngle(new THREE.Vector3(0, 1, 0), sat.userDataRaan);
+                    
+                    mesh.position.copy(pos);
+                    markersToScale.push(mesh);
+            }
+        });
+        } else if (!showSat) {
+            // Hide all
+            earthSatellites.forEach(m => earthSystemGroup.remove(m));
+            earthSatellites.clear();
+        }
+
+        // 4. Focus + Camera Follow (body OR mission)
+        const targetPos = new THREE.Vector3();
+
+        if (!scene.userData.lastTargetPos) scene.userData.lastTargetPos = new THREE.Vector3();
+
+        if (focusTarget === "Sun") {
+            targetPos.set(0, 0, 0);
+        } else if (focusTarget === "Earth") {
+            targetPos.copy(earthSystemGroup.position);
+        } else if (focusTarget.startsWith("mission:")) {
+            const name = focusTarget.slice("mission:".length);
+            const missionNode = activeMissions.get(name);
+            if (missionNode?.marker) {
+                targetPos.copy(missionNode.marker.position);
+            } else {
+                targetPos.set(0, 0, 0);
+            }
+        } else {
+            const node = scene.userData.bodyNodes?.[focusTarget];
+            if (node?.group) targetPos.copy(node.group.getWorldPosition(new THREE.Vector3()));
+        }
+
+        // Move camera + controls target by the same delta so the target stays “pinned” in view while orbiting.
+        const delta = targetPos.clone().sub(scene.userData.lastTargetPos);
+        camera.position.add(delta);
+        controls.target.add(delta);
+        scene.userData.lastTargetPos.copy(targetPos);
+
+        // Smoothly aim controls target at the focused object
+        controls.target.lerp(targetPos, 0.15);
+
+        controls.update();
+
+        // Keep marker size constant in screen-space AFTER camera/controls update.
+        // This avoids apparent size changes when objects move a lot per frame (high sim speed).
+        const desiredPx = baseMarkerPx * markerScale;
+        for (const mesh of markersToScale) {
+            applyConstantPixelSize(mesh, desiredPx);
+        }
+        renderer.render(scene, camera);
+    }
+
+    // Input Events
+    document.getElementById('speedRange').oninput = (e) => speedExp = Number(e.target.value);
+    document.getElementById('timeScrubber').oninput = (e) => {
+        const pct = e.target.value / 100;
+        simTime = START_TIME + (END_TIME - START_TIME) * pct;
+    };
+
+    // Resize
+    window.addEventListener('resize', () => {
+        camera.aspect = window.innerWidth / window.innerHeight;
+        camera.updateProjectionMatrix();
+        renderer.setSize(window.innerWidth, window.innerHeight);
+    });
+
+    // Start
+    loadData();
+    animate();
+
+</script>
+</body>
+</html>

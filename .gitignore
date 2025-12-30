@@ -8,3 +8,8 @@ wheels/
 
 # Virtual environments
 .venv
+
+
+
+# data files (should be refreshed locally before runs)
+spacecraft_data.json
